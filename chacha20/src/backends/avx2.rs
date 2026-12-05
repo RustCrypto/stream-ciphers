@@ -259,8 +259,26 @@ unsafe fn rounds<R: Rounds, const N: usize>(
     for i in 0..N {
         vs[i] = [v[0], v[1], v[2], c[i]];
     }
+    let rol16_mask = _mm256_set_epi64x(
+        0x0d0c_0f0e_0908_0b0a,
+        0x0504_0706_0100_0302,
+        0x0d0c_0f0e_0908_0b0a,
+        0x0504_0706_0100_0302,
+    );
+    let rol8_mask = _mm256_set_epi64x(
+        0x0e0d_0c0f_0a09_080b,
+        0x0605_0407_0201_0003,
+        0x0e0d_0c0f_0a09_080b,
+        0x0605_0407_0201_0003,
+    );
+
+    // The masks are hidden from the optimizer so that each rotation stays a single byte
+    // shuffle, instead of being split into a pair of word shuffles.
+    let rol16_mask = core::hint::black_box(rol16_mask);
+    let rol8_mask = core::hint::black_box(rol8_mask);
+
     for _ in 0..R::COUNT {
-        double_quarter_round(&mut vs);
+        double_quarter_round(&mut vs, rol16_mask, rol8_mask);
     }
 
     for i in 0..N {
@@ -275,10 +293,14 @@ unsafe fn rounds<R: Rounds, const N: usize>(
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn double_quarter_round<const N: usize>(v: &mut [[__m256i; 4]; N]) {
-    add_xor_rot(v);
+unsafe fn double_quarter_round<const N: usize>(
+    v: &mut [[__m256i; 4]; N],
+    rol16_mask: __m256i,
+    rol8_mask: __m256i,
+) {
+    add_xor_rot(v, rol16_mask, rol8_mask);
     rows_to_cols(v);
-    add_xor_rot(v);
+    add_xor_rot(v, rol16_mask, rol8_mask);
     cols_to_rows(v);
 }
 
@@ -358,20 +380,11 @@ unsafe fn cols_to_rows<const N: usize>(vs: &mut [[__m256i; 4]; N]) {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn add_xor_rot<const N: usize>(vs: &mut [[__m256i; 4]; N]) {
-    let rol16_mask = _mm256_set_epi64x(
-        0x0d0c_0f0e_0908_0b0a,
-        0x0504_0706_0100_0302,
-        0x0d0c_0f0e_0908_0b0a,
-        0x0504_0706_0100_0302,
-    );
-    let rol8_mask = _mm256_set_epi64x(
-        0x0e0d_0c0f_0a09_080b,
-        0x0605_0407_0201_0003,
-        0x0e0d_0c0f_0a09_080b,
-        0x0605_0407_0201_0003,
-    );
-
+unsafe fn add_xor_rot<const N: usize>(
+    vs: &mut [[__m256i; 4]; N],
+    rol16_mask: __m256i,
+    rol8_mask: __m256i,
+) {
     // a += b; d ^= a; d <<<= (16, 16, 16, 16);
     for [a, b, _, d] in vs.iter_mut() {
         *a = _mm256_add_epi32(*a, *b);
