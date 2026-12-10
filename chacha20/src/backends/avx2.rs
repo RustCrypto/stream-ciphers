@@ -18,7 +18,7 @@ use crate::{STATE_WORDS, chacha::Block};
 #[cfg(feature = "cipher")]
 use cipher::{
     BlockSizeUser, ParBlocks, ParBlocksSizeUser, StreamCipherBackend, StreamCipherClosure,
-    consts::{U4, U64},
+    consts::{U6, U64},
 };
 
 #[cfg(target_arch = "x86")]
@@ -26,10 +26,16 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-/// Number of blocks processed in parallel.
-const PAR_BLOCKS: usize = 4;
-/// Number of `__m256i` to store parallel blocks.
-const N: usize = PAR_BLOCKS / 2;
+/// Number of `__m256i` used to store the blocks that the cipher processes in parallel.
+///
+/// Each one holds two blocks. Six blocks need twelve of the sixteen AVX2 registers for
+/// their state, which leaves enough for the temporaries; eight blocks would have to
+/// spill state to the stack on every round.
+#[cfg(feature = "cipher")]
+const CIPHER_N: usize = 3;
+/// Number of `__m256i` used to store the blocks that the RNG generates in parallel.
+#[cfg(feature = "rng")]
+const RNG_N: usize = 2;
 
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -53,8 +59,8 @@ where
         8 => _mm256_add_epi64(c, _mm256_set_epi64x(0, 1, 0, 0)),
         _ => unreachable!(),
     };
-    let mut ctr = [c; N];
-    for i in 0..N {
+    let mut ctr = [c; CIPHER_N];
+    for i in 0..CIPHER_N {
         ctr[i] = c;
         c = match size_of::<V::Counter>() {
             4 => _mm256_add_epi32(c, _mm256_set_epi32(0, 0, 0, 2, 0, 0, 0, 2)),
@@ -62,7 +68,7 @@ where
             _ => unreachable!(),
         };
     }
-    let mut backend = Backend::<R, V> {
+    let mut backend = Backend::<R, V, CIPHER_N> {
         v,
         ctr,
         _pd: PhantomData,
@@ -94,12 +100,12 @@ where
     ];
     let mut c = _mm256_broadcastsi128_si256(_mm_loadu_si128(state_ptr.add(3)));
     c = _mm256_add_epi64(c, _mm256_set_epi64x(0, 1, 0, 0));
-    let mut ctr = [c; N];
-    for i in 0..N {
+    let mut ctr = [c; RNG_N];
+    for i in 0..RNG_N {
         ctr[i] = c;
         c = _mm256_add_epi64(c, _mm256_set_epi64x(0, 2, 0, 2));
     }
-    let mut backend = Backend::<R, V> {
+    let mut backend = Backend::<R, V, RNG_N> {
         v,
         ctr,
         _pd: PhantomData,
@@ -111,41 +117,34 @@ where
     core.state[13] = _mm256_extract_epi32(backend.ctr[0], 1) as u32;
 }
 
-struct Backend<R: Rounds, V: Variant> {
+struct Backend<R: Rounds, V: Variant, const N: usize> {
     v: [__m256i; 3],
     ctr: [__m256i; N],
     _pd: PhantomData<(R, V)>,
 }
 
 #[cfg(feature = "cipher")]
-impl<R: Rounds, V: Variant> BlockSizeUser for Backend<R, V> {
+impl<R: Rounds, V: Variant> BlockSizeUser for Backend<R, V, CIPHER_N> {
     type BlockSize = U64;
 }
 
 #[cfg(feature = "cipher")]
-impl<R: Rounds, V: Variant> ParBlocksSizeUser for Backend<R, V> {
-    type ParBlocksSize = U4;
+impl<R: Rounds, V: Variant> ParBlocksSizeUser for Backend<R, V, CIPHER_N> {
+    type ParBlocksSize = U6;
 }
 
 #[cfg(feature = "cipher")]
-impl<R: Rounds, V: Variant> StreamCipherBackend for Backend<R, V> {
+impl<R: Rounds, V: Variant> StreamCipherBackend for Backend<R, V, CIPHER_N> {
     #[inline(always)]
     fn gen_ks_block(&mut self, block: &mut Block) {
         unsafe {
-            let res = rounds::<R>(&self.v, &self.ctr);
-            for c in self.ctr.iter_mut() {
-                *c = match size_of::<V::Counter>() {
-                    4 => _mm256_add_epi32(*c, _mm256_set_epi32(0, 0, 0, 1, 0, 0, 0, 1)),
-                    8 => _mm256_add_epi64(*c, _mm256_set_epi64x(0, 1, 0, 1)),
-                    _ => unreachable!(),
-                };
-            }
+            let vs = rounds::<R, 1>(&self.v, &[self.ctr[0]]);
+            advance::<V, CIPHER_N>(&mut self.ctr, 1);
 
-            let res0: [__m128i; 8] = core::mem::transmute(res[0]);
-
+            let t: [__m128i; 8] = core::mem::transmute(vs[0]);
             let block_ptr = block.as_mut_ptr().cast::<__m128i>();
             for i in 0..4 {
-                _mm_storeu_si128(block_ptr.add(i), res0[2 * i]);
+                _mm_storeu_si128(block_ptr.add(i), t[2 * i]);
             }
         }
     }
@@ -153,40 +152,86 @@ impl<R: Rounds, V: Variant> StreamCipherBackend for Backend<R, V> {
     #[inline(always)]
     fn gen_par_ks_blocks(&mut self, blocks: &mut ParBlocks<Self>) {
         unsafe {
-            let vs = rounds::<R>(&self.v, &self.ctr);
+            let vs = rounds::<R, CIPHER_N>(&self.v, &self.ctr);
+            advance::<V, CIPHER_N>(&mut self.ctr, 2 * CIPHER_N as i32);
+            store(vs, blocks.as_mut_ptr().cast());
+        }
+    }
 
-            let pb = PAR_BLOCKS as i32;
-            for c in self.ctr.iter_mut() {
-                *c = match size_of::<V::Counter>() {
-                    4 => _mm256_add_epi32(*c, _mm256_set_epi32(0, 0, 0, pb, 0, 0, 0, pb)),
-                    8 => {
-                        _mm256_add_epi64(*c, _mm256_set_epi64x(0, i64::from(pb), 0, i64::from(pb)))
-                    }
-                    _ => unreachable!(),
-                }
+    #[inline(always)]
+    fn gen_tail_blocks(&mut self, blocks: &mut [Block]) {
+        assert!(blocks.len() < 2 * CIPHER_N);
+        // Only run the rounds over as many registers as the tail needs.
+        let (quad, blocks) = match blocks.split_first_chunk_mut::<4>() {
+            Some((quad, rest)) => (Some(quad), rest),
+            None => (None, blocks),
+        };
+        let (pair, blocks) = match blocks.split_first_chunk_mut::<2>() {
+            Some((pair, rest)) => (Some(pair), rest),
+            None => (None, blocks),
+        };
+        unsafe {
+            if let Some(quad) = quad {
+                let vs = rounds::<R, 2>(&self.v, &[self.ctr[0], self.ctr[1]]);
+                advance::<V, CIPHER_N>(&mut self.ctr, 4);
+                store(vs, quad.as_mut_ptr().cast());
             }
-
-            let mut block_ptr = blocks.as_mut_ptr().cast::<__m128i>();
-            for v in vs {
-                let t: [__m128i; 8] = core::mem::transmute(v);
-                for i in 0..4 {
-                    _mm_storeu_si128(block_ptr.add(i), t[2 * i]);
-                    _mm_storeu_si128(block_ptr.add(4 + i), t[2 * i + 1]);
-                }
-                block_ptr = block_ptr.add(8);
+            if let Some(pair) = pair {
+                let vs = rounds::<R, 1>(&self.v, &[self.ctr[0]]);
+                advance::<V, CIPHER_N>(&mut self.ctr, 2);
+                store(vs, pair.as_mut_ptr().cast());
             }
+        }
+        if let [block] = blocks {
+            self.gen_ks_block(block);
         }
     }
 }
 
+/// Advances every block counter by the given number of blocks.
+#[inline]
+#[target_feature(enable = "avx2")]
+#[cfg(feature = "cipher")]
+unsafe fn advance<V: Variant, const N: usize>(ctr: &mut [__m256i; N], blocks: i32) {
+    for c in ctr.iter_mut() {
+        *c = match size_of::<V::Counter>() {
+            4 => _mm256_add_epi32(*c, _mm256_set_epi32(0, 0, 0, blocks, 0, 0, 0, blocks)),
+            8 => _mm256_add_epi64(
+                *c,
+                _mm256_set_epi64x(0, i64::from(blocks), 0, i64::from(blocks)),
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Writes `2 * N` keystream blocks to `block_ptr`.
+///
+/// # Safety
+///
+/// `block_ptr` must be valid for writes of `2 * N` blocks.
+#[inline]
+#[target_feature(enable = "avx2")]
+#[cfg(feature = "cipher")]
+unsafe fn store<const N: usize>(vs: [[__m256i; 4]; N], mut block_ptr: *mut __m128i) {
+    for v in vs {
+        let t: [__m128i; 8] = core::mem::transmute(v);
+        for i in 0..4 {
+            _mm_storeu_si128(block_ptr.add(i), t[2 * i]);
+            _mm_storeu_si128(block_ptr.add(4 + i), t[2 * i + 1]);
+        }
+        block_ptr = block_ptr.add(8);
+    }
+}
+
 #[cfg(feature = "rng")]
-impl<R: Rounds, V: Variant> Backend<R, V> {
+impl<R: Rounds, V: Variant> Backend<R, V, RNG_N> {
     #[inline(always)]
     fn rng_gen_par_ks_blocks(&mut self, blocks: &mut [u32; 64]) {
         unsafe {
-            let vs = rounds::<R>(&self.v, &self.ctr);
+            let vs = rounds::<R, RNG_N>(&self.v, &self.ctr);
 
-            let pb = PAR_BLOCKS as i32;
+            let pb = 2 * RNG_N as i32;
             for c in self.ctr.iter_mut() {
                 *c = _mm256_add_epi64(*c, _mm256_set_epi64x(0, i64::from(pb), 0, i64::from(pb)));
             }
@@ -206,13 +251,34 @@ impl<R: Rounds, V: Variant> Backend<R, V> {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn rounds<R: Rounds>(v: &[__m256i; 3], c: &[__m256i; N]) -> [[__m256i; 4]; N] {
+unsafe fn rounds<R: Rounds, const N: usize>(
+    v: &[__m256i; 3],
+    c: &[__m256i; N],
+) -> [[__m256i; 4]; N] {
     let mut vs: [[__m256i; 4]; N] = [[_mm256_setzero_si256(); 4]; N];
     for i in 0..N {
         vs[i] = [v[0], v[1], v[2], c[i]];
     }
+    let rol16_mask = _mm256_set_epi64x(
+        0x0d0c_0f0e_0908_0b0a,
+        0x0504_0706_0100_0302,
+        0x0d0c_0f0e_0908_0b0a,
+        0x0504_0706_0100_0302,
+    );
+    let rol8_mask = _mm256_set_epi64x(
+        0x0e0d_0c0f_0a09_080b,
+        0x0605_0407_0201_0003,
+        0x0e0d_0c0f_0a09_080b,
+        0x0605_0407_0201_0003,
+    );
+
+    // The masks are hidden from the optimizer so that each rotation stays a single byte
+    // shuffle, instead of being split into a pair of word shuffles.
+    let rol16_mask = core::hint::black_box(rol16_mask);
+    let rol8_mask = core::hint::black_box(rol8_mask);
+
     for _ in 0..R::COUNT {
-        double_quarter_round(&mut vs);
+        double_quarter_round(&mut vs, rol16_mask, rol8_mask);
     }
 
     for i in 0..N {
@@ -227,10 +293,14 @@ unsafe fn rounds<R: Rounds>(v: &[__m256i; 3], c: &[__m256i; N]) -> [[__m256i; 4]
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn double_quarter_round(v: &mut [[__m256i; 4]; N]) {
-    add_xor_rot(v);
+unsafe fn double_quarter_round<const N: usize>(
+    v: &mut [[__m256i; 4]; N],
+    rol16_mask: __m256i,
+    rol8_mask: __m256i,
+) {
+    add_xor_rot(v, rol16_mask, rol8_mask);
     rows_to_cols(v);
-    add_xor_rot(v);
+    add_xor_rot(v, rol16_mask, rol8_mask);
     cols_to_rows(v);
 }
 
@@ -271,7 +341,7 @@ unsafe fn double_quarter_round(v: &mut [[__m256i; 4]; N]) {
 /// - https://github.com/floodyberry/chacha-opt/blob/0ab65cb99f5016633b652edebaf3691ceb4ff753/chacha_blocks_ssse3-64.S#L639-L643
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn rows_to_cols(vs: &mut [[__m256i; 4]; N]) {
+unsafe fn rows_to_cols<const N: usize>(vs: &mut [[__m256i; 4]; N]) {
     // c >>>= 32; d >>>= 64; a >>>= 96;
     for [a, _, c, d] in vs {
         *c = _mm256_shuffle_epi32(*c, 0b_00_11_10_01); // _MM_SHUFFLE(0, 3, 2, 1)
@@ -299,7 +369,7 @@ unsafe fn rows_to_cols(vs: &mut [[__m256i; 4]; N]) {
 /// reversing the transformation of [`rows_to_cols`].
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn cols_to_rows(vs: &mut [[__m256i; 4]; N]) {
+unsafe fn cols_to_rows<const N: usize>(vs: &mut [[__m256i; 4]; N]) {
     // c <<<= 32; d <<<= 64; a <<<= 96;
     for [a, _, c, d] in vs {
         *c = _mm256_shuffle_epi32(*c, 0b_10_01_00_11); // _MM_SHUFFLE(2, 1, 0, 3)
@@ -310,20 +380,11 @@ unsafe fn cols_to_rows(vs: &mut [[__m256i; 4]; N]) {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn add_xor_rot(vs: &mut [[__m256i; 4]; N]) {
-    let rol16_mask = _mm256_set_epi64x(
-        0x0d0c_0f0e_0908_0b0a,
-        0x0504_0706_0100_0302,
-        0x0d0c_0f0e_0908_0b0a,
-        0x0504_0706_0100_0302,
-    );
-    let rol8_mask = _mm256_set_epi64x(
-        0x0e0d_0c0f_0a09_080b,
-        0x0605_0407_0201_0003,
-        0x0e0d_0c0f_0a09_080b,
-        0x0605_0407_0201_0003,
-    );
-
+unsafe fn add_xor_rot<const N: usize>(
+    vs: &mut [[__m256i; 4]; N],
+    rol16_mask: __m256i,
+    rol8_mask: __m256i,
+) {
     // a += b; d ^= a; d <<<= (16, 16, 16, 16);
     for [a, b, _, d] in vs.iter_mut() {
         *a = _mm256_add_epi32(*a, *b);
