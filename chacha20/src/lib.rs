@@ -33,6 +33,22 @@ pub use rng::{ChaCha8Rng, ChaCha12Rng, ChaCha20Rng, Seed, SerializedRngState};
 #[cfg(feature = "xchacha")]
 pub use xchacha::{XChaCha8, XChaCha12, XChaCha20, XNonce, hchacha};
 
+/// Low-level access to backends, for callers that interleave work of their own with
+/// the cipher's rounds.
+#[cfg(all(
+    feature = "cipher",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(chacha20_backend = "soft"),
+    not(chacha20_backend = "sse2"),
+    not(chacha20_backend = "avx512")
+))]
+pub mod hazmat {
+    /// The AVX2 backend.
+    pub mod avx2 {
+        pub use crate::backends::avx2::{Interleave, NoWork, ParState};
+    }
+}
+
 use cfg_if::cfg_if;
 use core::{fmt, marker::PhantomData};
 use variants::Variant;
