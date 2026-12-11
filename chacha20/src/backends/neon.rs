@@ -174,7 +174,11 @@ impl<R: Rounds, V: Variant> Backend<R, V> {
             }
         });
         let mut rows = initial;
-        for _ in 0..R::COUNT {
+        // LLVM unrolls each half of ChaCha20's ten double rounds, but not one loop of all ten.
+        for _ in 0..R::COUNT / 2 {
+            double_quarter_round(&mut rows);
+        }
+        for _ in R::COUNT / 2..R::COUNT {
             double_quarter_round(&mut rows);
         }
         for ((block, rows), initial) in blocks.iter_mut().zip(rows).zip(initial) {
