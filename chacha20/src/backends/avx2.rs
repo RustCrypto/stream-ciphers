@@ -1,11 +1,4 @@
 //! AVX2 backend.
-
-#![allow(unsafe_op_in_unsafe_fn, reason = "needs triage")]
-#![allow(clippy::cast_possible_truncation, reason = "needs triage")]
-#![allow(clippy::cast_possible_wrap, reason = "needs triage")]
-#![allow(clippy::cast_sign_loss, reason = "needs triage")]
-#![allow(clippy::undocumented_unsafe_blocks, reason = "TODO")]
-
 use crate::{Rounds, Variant};
 use core::marker::PhantomData;
 
@@ -33,6 +26,7 @@ use core::arch::x86_64::*;
 /// spill state to the stack on every round.
 #[cfg(feature = "cipher")]
 const CIPHER_N: usize = 3;
+
 /// Number of `__m256i` used to store the blocks that the RNG generates in parallel.
 #[cfg(feature = "rng")]
 const RNG_N: usize = 2;
@@ -79,10 +73,10 @@ where
 
     f.call(&mut backend);
 
-    state[12] = _mm256_extract_epi32(backend.ctr[0], 0) as u32;
+    state[12] = _mm256_extract_epi32(backend.ctr[0], 0).cast_unsigned();
     match size_of::<V::Counter>() {
         4 => {}
-        8 => state[13] = _mm256_extract_epi32(backend.ctr[0], 1) as u32,
+        8 => state[13] = _mm256_extract_epi32(backend.ctr[0], 1).cast_unsigned(),
         _ => unreachable!(),
     }
 }
@@ -119,8 +113,8 @@ where
 
     backend.rng_gen_par_ks_blocks(buffer);
 
-    core.state[12] = _mm256_extract_epi32(backend.ctr[0], 0) as u32;
-    core.state[13] = _mm256_extract_epi32(backend.ctr[0], 1) as u32;
+    core.state[12] = _mm256_extract_epi32(backend.ctr[0], 0).cast_unsigned();
+    core.state[13] = _mm256_extract_epi32(backend.ctr[0], 1).cast_unsigned();
 }
 
 struct Backend<R: Rounds, V: Variant, const N: usize> {
@@ -160,7 +154,8 @@ impl<R: Rounds, V: Variant> Backend<R, V, CIPHER_N> {
     #[target_feature(enable = "avx2")]
     fn gen_par_ks_blocks_inner(&mut self, blocks: &mut ParBlocks<Self>) {
         let vs = rounds::<R, CIPHER_N>(&self.v, &self.ctr);
-        advance::<V, CIPHER_N>(&mut self.ctr, 2 * CIPHER_N as i32);
+        let n = 2 * i32::try_from(CIPHER_N).expect("CIPHER_N fits into i32");
+        advance::<V, CIPHER_N>(&mut self.ctr, n);
         store(vs, &mut blocks.0);
     }
 
@@ -239,9 +234,10 @@ impl<R: Rounds, V: Variant> Backend<R, V, RNG_N> {
     fn rng_gen_par_ks_blocks(&mut self, blocks: &mut [u32; 64]) {
         let vs = rounds::<R, RNG_N>(&self.v, &self.ctr);
 
-        let pb = 2 * RNG_N as i32;
+        let pb = 2 * i64::try_from(RNG_N).expect("RNG_N fits into i64");
+
         for c in self.ctr.iter_mut() {
-            *c = _mm256_add_epi64(*c, _mm256_set_epi64x(0, i64::from(pb), 0, i64::from(pb)));
+            *c = _mm256_add_epi64(*c, _mm256_set_epi64x(0, pb, 0, pb));
         }
 
         assert_eq!(size_of_val(&vs), size_of_val(blocks));
@@ -442,6 +438,11 @@ fn store<const N: usize, const M: usize>(vs: [[__m256i; 4]; N], blocks: &mut [Bl
 
 #[target_feature(enable = "avx2")]
 fn broadcast_load(state: &[u32; 4]) -> __m256i {
+    const { assert!(size_of::<[u32; 4]>() == size_of::<__m128i>()) }
+
+    // SAFETY: any bit pattern is valid for `__m128i`,
+    // sizes of `[u32; 4]` and `__m128i` are equal, and
+    // `_mm_loadu_si128` supports unaligned loads
     let val = unsafe { _mm_loadu_si128(state.as_ptr().cast()) };
     _mm256_broadcastsi128_si256(val)
 }
