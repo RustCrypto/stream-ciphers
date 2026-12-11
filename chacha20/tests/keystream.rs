@@ -3,7 +3,7 @@
 
 use chacha20::{ChaCha8, ChaCha12, ChaCha20, KeyIvInit};
 use cipher::{
-    StreamCipher, StreamCipherSeek,
+    StreamCipher,
     consts::{U12, U32},
 };
 use hex_literal::hex;
@@ -110,6 +110,7 @@ fn reference_matches_rfc8439_2_3_2() {
 #[test]
 fn chacha20_legacy_carries_into_the_high_counter_word() {
     use chacha20::{ChaCha20Legacy, LegacyNonce};
+    use cipher::StreamCipherSeek;
 
     let nonce = hex!("9e3107c562d84bf0");
     let nonce_words = le_words(&nonce);
