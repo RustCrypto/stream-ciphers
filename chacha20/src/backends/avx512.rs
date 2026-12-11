@@ -27,7 +27,7 @@ const BLOCKS_PER_VECTOR: usize = 4;
 const MAX_N: usize = MAX_PAR_BLOCKS / BLOCKS_PER_VECTOR;
 
 #[inline]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f", enable = "avx512vl")]
 #[cfg(feature = "cipher")]
 pub(crate) unsafe fn inner<R, F, V>(state: &mut [u32; STATE_WORDS], f: F)
 where
