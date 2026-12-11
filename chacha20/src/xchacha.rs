@@ -110,6 +110,7 @@ impl<R: Rounds> ZeroizeOnDrop for XChaChaCore<R> {}
 ///
 /// <http://cr.yp.to/snuffle/xsalsa-20110204.pdf>
 #[must_use]
+#[allow(clippy::missing_panics_doc)]
 pub fn hchacha<R: Rounds>(key: &Key, input: &Array<u8, U16>) -> Array<u8, U32> {
     let mut state = [0u32; STATE_WORDS];
     state[..4].copy_from_slice(&CONSTANTS);
@@ -141,12 +142,15 @@ pub fn hchacha<R: Rounds>(key: &Key, input: &Array<u8, U16>) -> Array<u8, U32> {
 
     let mut output = Array::default();
 
-    for (chunk, val) in output[..16].chunks_exact_mut(4).zip(&state[..4]) {
-        chunk.copy_from_slice(&val.to_le_bytes());
+    let (chunks, tail) = output.as_chunks_mut();
+    assert!(tail.is_empty());
+
+    for (chunk, val) in chunks[..4].iter_mut().zip(&state[..4]) {
+        *chunk = val.to_le_bytes();
     }
 
-    for (chunk, val) in output[16..].chunks_exact_mut(4).zip(&state[12..]) {
-        chunk.copy_from_slice(&val.to_le_bytes());
+    for (chunk, val) in chunks[4..].iter_mut().zip(&state[12..]) {
+        *chunk = val.to_le_bytes();
     }
 
     output

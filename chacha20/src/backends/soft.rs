@@ -39,8 +39,11 @@ impl<R: Rounds, V: Variant> StreamCipherBackend for Backend<'_, R, V> {
             self.0.state[13] = (ctr >> 32) as u32;
         }
 
-        for (chunk, val) in block.chunks_exact_mut(4).zip(res.iter()) {
-            chunk.copy_from_slice(&val.to_le_bytes());
+        let (chunks, tail) = block.as_chunks_mut();
+        assert!(tail.is_empty());
+        assert_eq!(chunks.len(), res.len());
+        for (chunk, val) in chunks.iter_mut().zip(res) {
+            *chunk = val.to_le_bytes();
         }
     }
 }
