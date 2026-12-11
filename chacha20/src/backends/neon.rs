@@ -1,8 +1,11 @@
 //! NEON-optimized implementation for aarch64 CPUs.
 //!
-//! Adapted from the Crypto++ `chacha_simd` implementation by Jack Lloyd and
-//! Jeffrey Walton (public domain), but uses **8-block** outer batches for
-//! bulk paths (see `ChaCha20_512_neon` in OpenSSL).
+//! Single blocks use the row layout of the Crypto++ `chacha_simd`
+//! implementation by Jack Lloyd and Jeffrey Walton (public domain), with one
+//! row of a block in each vector. Requests of two to eight blocks hold one
+//! state word of four blocks in each vector instead. The aarch64
+//! ChaCha20-Poly1305 assembly of ring and aws-lc credits this layout to Andrew
+//! Moon.
 
 #![allow(unsafe_op_in_unsafe_fn, reason = "needs triage")]
 
@@ -130,94 +133,70 @@ macro_rules! add_assign_vec {
 impl<R: Rounds, V: Variant> StreamCipherBackend for Backend<R, V> {
     #[inline(always)]
     fn gen_ks_block(&mut self, block: &mut Block) {
-        let state3 = self.state[3];
-        let mut par = ParBlocks::<Self>::default();
-        self.gen_par_ks_blocks(&mut par);
-        *block = par[0];
-
         // SAFETY: we have used conditional compilation to ensure NEON is available
         unsafe {
-            self.state[3] = add_counter!(state3, vld1q_u32([1, 0, 0, 0].as_ptr()), V);
+            let mut blocks = [self.state];
+            for _ in 0..R::COUNT {
+                double_quarter_round(&mut blocks);
+            }
+            let [rows] = blocks;
+            for (i, (row, initial)) in rows.into_iter().zip(self.state).enumerate() {
+                vst1q_u8(
+                    block.as_mut_ptr().add(i << 4),
+                    vreinterpretq_u8_u32(vaddq_u32(row, initial)),
+                );
+            }
+            self.state[3] = add_counter!(self.state[3], self.ctrs[0], V);
         }
     }
 
     #[inline(always)]
     fn gen_par_ks_blocks(&mut self, dest: &mut ParBlocks<Self>) {
         // SAFETY: we have used conditional compilation to ensure NEON is available
-        unsafe {
-            let mut blocks = [
-                [self.state[0], self.state[1], self.state[2], self.state[3]],
-                [
-                    self.state[0],
-                    self.state[1],
-                    self.state[2],
-                    add_counter!(self.state[3], self.ctrs[0], V),
-                ],
-                [
-                    self.state[0],
-                    self.state[1],
-                    self.state[2],
-                    add_counter!(self.state[3], self.ctrs[1], V),
-                ],
-                [
-                    self.state[0],
-                    self.state[1],
-                    self.state[2],
-                    add_counter!(self.state[3], self.ctrs[2], V),
-                ],
-                [
-                    self.state[0],
-                    self.state[1],
-                    self.state[2],
-                    add_counter!(self.state[3], self.ctrs[3], V),
-                ],
-                [
-                    self.state[0],
-                    self.state[1],
-                    self.state[2],
-                    add_counter!(self.state[3], self.ctrs[4], V),
-                ],
-                [
-                    self.state[0],
-                    self.state[1],
-                    self.state[2],
-                    add_counter!(self.state[3], self.ctrs[5], V),
-                ],
-                [
-                    self.state[0],
-                    self.state[1],
-                    self.state[2],
-                    add_counter!(self.state[3], self.ctrs[6], V),
-                ],
-            ];
+        unsafe { self.write_ks_blocks(dest) }
+    }
 
-            for _ in 0..R::COUNT {
-                double_quarter_round(&mut blocks);
-            }
-
-            for block in 0..8 {
-                // add state to block
-                for state_row in 0..3 {
-                    add_assign_vec!(blocks[block][state_row], self.state[state_row]);
-                }
-                if block > 0 {
-                    add_assign_vec!(
-                        blocks[block][3],
-                        add_counter!(self.state[3], self.ctrs[block - 1], V)
-                    );
-                } else {
-                    add_assign_vec!(blocks[block][3], self.state[3]);
-                }
-                // write blocks to dest
-                for state_row in 0..4 {
-                    vst1q_u8(
-                        dest[block].as_mut_ptr().add(state_row << 4),
-                        vreinterpretq_u8_u32(blocks[block][state_row]),
-                    );
-                }
-            }
-            self.state[3] = add_counter!(self.state[3], self.ctrs[7], V);
+    #[inline(always)]
+    fn gen_tail_blocks(&mut self, blocks: &mut [Block]) {
+        match blocks {
+            [] => {}
+            [block] => self.gen_ks_block(block),
+            // SAFETY: we have used conditional compilation to ensure NEON is available
+            _ => unsafe { self.write_ks_blocks(blocks) },
         }
+    }
+}
+
+#[cfg(feature = "cipher")]
+impl<R: Rounds, V: Variant> Backend<R, V> {
+    /// Writes the keystream of `blocks.len()` blocks, at most 8, and advances
+    /// the counter past them.
+    ///
+    /// The blocks are computed four at a time as [`Words`], so a request for
+    /// up to four blocks costs one set of rounds over four blocks.
+    #[inline(always)]
+    unsafe fn write_ks_blocks(&mut self, blocks: &mut [Block]) {
+        let (low, high) = blocks.split_at_mut(blocks.len().min(4));
+        let low_initial = broadcast_state::<V>(&self.state, 0);
+        let mut low_words = low_initial;
+        if high.is_empty() {
+            for _ in 0..R::COUNT {
+                low_words = double_quarter_round_words(low_words);
+            }
+        } else {
+            let high_initial = broadcast_state::<V>(&self.state, 4);
+            let mut high_words = high_initial;
+            for _ in 0..R::COUNT {
+                low_words = double_quarter_round_words(low_words);
+                high_words = double_quarter_round_words(high_words);
+            }
+            add_and_store_words(high_words, high_initial, high);
+        }
+        add_and_store_words(low_words, low_initial, low);
+
+        #[allow(clippy::cast_possible_truncation, reason = "at most 8 blocks")]
+        let count = blocks.len() as u32;
+        self.state[3] = add_counter!(self.state[3], vsetq_lane_u32::<0>(count, vdupq_n_u32(0)), V);
     }
 }
 
@@ -360,5 +339,157 @@ unsafe fn cols_to_rows<const N: usize>(blocks: &mut [[uint32x4_t; 4]; N]) {
         extract!(block[1], 3);
         extract!(block[2], 2);
         extract!(block[3], 1);
+    }
+}
+
+/// The state of four consecutive blocks with a single word of all four in each
+/// vector, so that the quarter rounds need no shuffles between them.
+#[cfg(feature = "cipher")]
+type Words = [uint32x4_t; 16];
+
+/// Returns the state of the four blocks from `offset` blocks past the counter
+/// in `rows`, with each word broadcast to all four lanes.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+unsafe fn broadcast_state<V: Variant>(rows: &[uint32x4_t; 4], offset: u32) -> Words {
+    let [r0, r1, r2, r3] = *rows;
+    let lanes = vaddq_u32(vdupq_n_u32(offset), vld1q_u32([0, 1, 2, 3].as_ptr()));
+    let base = vdupq_laneq_u32::<0>(r3);
+    let counter = vaddq_u32(base, lanes);
+    let mut word13 = vdupq_laneq_u32::<1>(r3);
+    if size_of::<V::Counter>() == 8 {
+        // A lane whose low counter word wrapped is below `base`, and
+        // subtracting its all-ones comparison mask adds the carry.
+        word13 = vsubq_u32(word13, vcltq_u32(counter, base));
+    }
+    [
+        vdupq_laneq_u32::<0>(r0),
+        vdupq_laneq_u32::<1>(r0),
+        vdupq_laneq_u32::<2>(r0),
+        vdupq_laneq_u32::<3>(r0),
+        vdupq_laneq_u32::<0>(r1),
+        vdupq_laneq_u32::<1>(r1),
+        vdupq_laneq_u32::<2>(r1),
+        vdupq_laneq_u32::<3>(r1),
+        vdupq_laneq_u32::<0>(r2),
+        vdupq_laneq_u32::<1>(r2),
+        vdupq_laneq_u32::<2>(r2),
+        vdupq_laneq_u32::<3>(r2),
+        counter,
+        word13,
+        vdupq_laneq_u32::<2>(r3),
+        vdupq_laneq_u32::<3>(r3),
+    ]
+}
+
+#[cfg(feature = "cipher")]
+macro_rules! quarter_round_words {
+    ($a:ident, $b:ident, $c:ident, $d:ident) => {
+        $a = vaddq_u32($a, $b);
+        $d = veorq_u32($d, $a);
+        rotate_left!($d, 16);
+        $c = vaddq_u32($c, $d);
+        $b = veorq_u32($b, $c);
+        rotate_left!($b, 12);
+        $a = vaddq_u32($a, $b);
+        $d = veorq_u32($d, $a);
+        rotate_left!($d, 8);
+        $c = vaddq_u32($c, $d);
+        $b = veorq_u32($b, $c);
+        rotate_left!($b, 7);
+    };
+}
+
+#[cfg(feature = "cipher")]
+#[inline(always)]
+unsafe fn double_quarter_round_words(words: Words) -> Words {
+    let [
+        mut x0,
+        mut x1,
+        mut x2,
+        mut x3,
+        mut x4,
+        mut x5,
+        mut x6,
+        mut x7,
+        mut x8,
+        mut x9,
+        mut x10,
+        mut x11,
+        mut x12,
+        mut x13,
+        mut x14,
+        mut x15,
+    ] = words;
+    quarter_round_words!(x0, x4, x8, x12);
+    quarter_round_words!(x1, x5, x9, x13);
+    quarter_round_words!(x2, x6, x10, x14);
+    quarter_round_words!(x3, x7, x11, x15);
+    quarter_round_words!(x0, x5, x10, x15);
+    quarter_round_words!(x1, x6, x11, x12);
+    quarter_round_words!(x2, x7, x8, x13);
+    quarter_round_words!(x3, x4, x9, x14);
+    [
+        x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15,
+    ]
+}
+
+/// Returns the rows of the four blocks whose words `a`, `b`, `c` and `d` hold.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+unsafe fn transpose(a: uint32x4_t, b: uint32x4_t, c: uint32x4_t, d: uint32x4_t) -> [uint32x4_t; 4] {
+    let ab_even = vreinterpretq_u64_u32(vtrn1q_u32(a, b));
+    let ab_odd = vreinterpretq_u64_u32(vtrn2q_u32(a, b));
+    let cd_even = vreinterpretq_u64_u32(vtrn1q_u32(c, d));
+    let cd_odd = vreinterpretq_u64_u32(vtrn2q_u32(c, d));
+    [
+        vreinterpretq_u32_u64(vtrn1q_u64(ab_even, cd_even)),
+        vreinterpretq_u32_u64(vtrn1q_u64(ab_odd, cd_odd)),
+        vreinterpretq_u32_u64(vtrn2q_u64(ab_even, cd_even)),
+        vreinterpretq_u32_u64(vtrn2q_u64(ab_odd, cd_odd)),
+    ]
+}
+
+/// Adds `initial` to `words` and writes the first `blocks.len()` of the four
+/// blocks to `blocks`.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+unsafe fn add_and_store_words(words: Words, initial: Words, blocks: &mut [Block]) {
+    let mut sum = words;
+    for (word, start) in sum.iter_mut().zip(initial) {
+        *word = vaddq_u32(*word, start);
+    }
+    let [
+        x0,
+        x1,
+        x2,
+        x3,
+        x4,
+        x5,
+        x6,
+        x7,
+        x8,
+        x9,
+        x10,
+        x11,
+        x12,
+        x13,
+        x14,
+        x15,
+    ] = sum;
+    let [a0, a1, a2, a3] = transpose(x0, x1, x2, x3);
+    let [b0, b1, b2, b3] = transpose(x4, x5, x6, x7);
+    let [c0, c1, c2, c3] = transpose(x8, x9, x10, x11);
+    let [d0, d1, d2, d3] = transpose(x12, x13, x14, x15);
+    let rows = [
+        [a0, b0, c0, d0],
+        [a1, b1, c1, d1],
+        [a2, b2, c2, d2],
+        [a3, b3, c3, d3],
+    ];
+    for (block, rows) in blocks.iter_mut().zip(rows) {
+        for (i, row) in rows.into_iter().enumerate() {
+            vst1q_u8(block.as_mut_ptr().add(i << 4), vreinterpretq_u8_u32(row));
+        }
     }
 }
