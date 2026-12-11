@@ -1,11 +1,11 @@
 //! NEON-optimized implementation for aarch64 CPUs.
 //!
-//! Single blocks use the row layout of the Crypto++ `chacha_simd`
-//! implementation by Jack Lloyd and Jeffrey Walton (public domain), with one
-//! row of a block in each vector. Requests of two to eight blocks hold one
-//! state word of four blocks in each vector instead. The aarch64
-//! ChaCha20-Poly1305 assembly of ring and aws-lc credits this layout to Andrew
-//! Moon.
+//! Requests of up to three blocks use the row layout of the Crypto++
+//! `chacha_simd` implementation by Jack Lloyd and Jeffrey Walton (public
+//! domain), with one row of a block in each vector. Requests of four to eight
+//! blocks hold one state word of four blocks in each vector instead. The
+//! aarch64 ChaCha20-Poly1305 assembly of ring and aws-lc credits this layout to
+//! Andrew Moon.
 
 #![allow(unsafe_op_in_unsafe_fn, reason = "needs triage")]
 
@@ -134,20 +134,7 @@ impl<R: Rounds, V: Variant> StreamCipherBackend for Backend<R, V> {
     #[inline(always)]
     fn gen_ks_block(&mut self, block: &mut Block) {
         // SAFETY: we have used conditional compilation to ensure NEON is available
-        unsafe {
-            let mut blocks = [self.state];
-            for _ in 0..R::COUNT {
-                double_quarter_round(&mut blocks);
-            }
-            let [rows] = blocks;
-            for (i, (row, initial)) in rows.into_iter().zip(self.state).enumerate() {
-                vst1q_u8(
-                    block.as_mut_ptr().add(i << 4),
-                    vreinterpretq_u8_u32(vaddq_u32(row, initial)),
-                );
-            }
-            self.state[3] = add_counter!(self.state[3], self.ctrs[0], V);
-        }
+        unsafe { self.write_row_blocks::<1>(core::slice::from_mut(block)) }
     }
 
     #[inline(always)]
@@ -158,22 +145,53 @@ impl<R: Rounds, V: Variant> StreamCipherBackend for Backend<R, V> {
 
     #[inline(always)]
     fn gen_tail_blocks(&mut self, blocks: &mut [Block]) {
-        match blocks {
-            [] => {}
-            [block] => self.gen_ks_block(block),
-            // SAFETY: we have used conditional compilation to ensure NEON is available
-            _ => unsafe { self.write_ks_blocks(blocks) },
+        // SAFETY: we have used conditional compilation to ensure NEON is available
+        unsafe {
+            match blocks.len() {
+                0 => {}
+                1 => self.write_row_blocks::<1>(blocks),
+                2 => self.write_row_blocks::<2>(blocks),
+                3 => self.write_row_blocks::<3>(blocks),
+                _ => self.write_ks_blocks(blocks),
+            }
         }
     }
 }
 
 #[cfg(feature = "cipher")]
 impl<R: Rounds, V: Variant> Backend<R, V> {
+    /// Writes the keystream of `N` blocks in row layout to `blocks` and advances
+    /// the counter past them.
+    ///
+    /// Up to three blocks finish sooner this way than as one set of [`Words`].
+    #[inline(always)]
+    unsafe fn write_row_blocks<const N: usize>(&mut self, blocks: &mut [Block]) {
+        let [s0, s1, s2, s3] = self.state;
+        let initial: [[uint32x4_t; 4]; N] = core::array::from_fn(|i| {
+            match i.checked_sub(1).and_then(|offset| self.ctrs.get(offset)) {
+                Some(&offset) => [s0, s1, s2, add_counter!(s3, offset, V)],
+                None => self.state,
+            }
+        });
+        let mut rows = initial;
+        for _ in 0..R::COUNT {
+            double_quarter_round(&mut rows);
+        }
+        for ((block, rows), initial) in blocks.iter_mut().zip(rows).zip(initial) {
+            for (i, (row, start)) in rows.into_iter().zip(initial).enumerate() {
+                vst1q_u8(
+                    block.as_mut_ptr().add(i << 4),
+                    vreinterpretq_u8_u32(vaddq_u32(row, start)),
+                );
+            }
+        }
+        self.advance(N);
+    }
+
     /// Writes the keystream of `blocks.len()` blocks, at most 8, and advances
     /// the counter past them.
     ///
-    /// The blocks are computed four at a time as [`Words`], so a request for
-    /// up to four blocks costs one set of rounds over four blocks.
+    /// The blocks are computed four at a time as [`Words`].
     #[inline(always)]
     unsafe fn write_ks_blocks(&mut self, blocks: &mut [Block]) {
         let (low, high) = blocks.split_at_mut(blocks.len().min(4));
@@ -193,10 +211,15 @@ impl<R: Rounds, V: Variant> Backend<R, V> {
             add_and_store_words(high_words, high_initial, high);
         }
         add_and_store_words(low_words, low_initial, low);
+        self.advance(blocks.len());
+    }
 
+    /// Advances the counter by `blocks`, at most 8.
+    #[inline(always)]
+    unsafe fn advance(&mut self, blocks: usize) {
         #[allow(clippy::cast_possible_truncation, reason = "at most 8 blocks")]
-        let count = blocks.len() as u32;
-        self.state[3] = add_counter!(self.state[3], vsetq_lane_u32::<0>(count, vdupq_n_u32(0)), V);
+        let count = vsetq_lane_u32::<0>(blocks as u32, vdupq_n_u32(0));
+        self.state[3] = add_counter!(self.state[3], count, V);
     }
 }
 
