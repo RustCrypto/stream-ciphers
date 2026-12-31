@@ -87,17 +87,17 @@ cfg_if! {
             if #[cfg(all(chacha20_avx512, chacha20_backend = "avx512"))] {
                 #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512vl")))]
                 compile_error!("You must enable `avx512f` and `avx512vl` target features with \
-                    `chacha20_backend = "avx512"` configuration option");
+                    `chacha20_backend = \"avx512\"` configuration option");
                 type Tokens = ();
             } else if #[cfg(chacha20_backend = "avx2")] {
                 #[cfg(not(target_feature = "avx2"))]
                 compile_error!("You must enable `avx2` target feature with \
-                    `chacha20_backend = "avx2"` configuration option");
+                    `chacha20_backend = \"avx2\"` configuration option");
                 type Tokens = ();
             } else if #[cfg(chacha20_backend = "sse2")] {
                 #[cfg(not(target_feature = "sse2"))]
                 compile_error!("You must enable `sse2` target feature with \
-                    `chacha20_backend = "sse2"` configuration option");
+                    `chacha20_backend = \"sse2\"` configuration option");
                 type Tokens = ();
             } else {
                 #[cfg(chacha20_avx512)]
