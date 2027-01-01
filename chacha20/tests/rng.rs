@@ -126,7 +126,7 @@ fn test_chacha_true_values_c() {
     let mut rng4 = ChaCha20Rng::from_seed(seed);
     rng4.set_block_pos(2);
     let mut buf = [0u8; 8];
-    for chunk in expected.chunks_exact(2) {
+    for chunk in expected.as_chunks::<2>().0 {
         rng4.fill_bytes(&mut buf);
         assert_eq!(buf[..4], chunk[0].to_le_bytes());
         assert_eq!(buf[4..], chunk[1].to_le_bytes());
@@ -318,7 +318,7 @@ fn counter_overflow_and_diagnostics() {
     rng.fill_bytes(&mut skipped_blocks);
     rng.fill_bytes(&mut output[64 * 3..]);
 
-    output.chunks_exact(64).enumerate().skip(1).zip(&[first_block_after_overflow, second_block_after_overflow, second_block_after_overflow]).for_each(|((i, a), b)| {
+    output.as_chunks::<64>().0.iter().enumerate().skip(1).zip(&[first_block_after_overflow, second_block_after_overflow, second_block_after_overflow]).for_each(|((i, a), b)| {
         let (index_of_first_incorrect_word, num_incorrect_bytes) = count_incorrect_bytes(a, b);
         let msg = if num_incorrect_bytes == 0 {
             "The block was correct and this will not be shown"

@@ -148,17 +148,18 @@ impl<R: Rounds, V: Variant> ChaChaCore<R, V> {
 
         const_dst.copy_from_slice(&CONSTANTS);
 
-        // TODO(tarcieri): when MSRV 1.88, use `[T]::as_chunks` to avoid panic
-        #[allow(clippy::unwrap_used, reason = "MSRV TODO")]
-        {
-            for (src, dst) in key.chunks_exact(4).zip(key_dst) {
-                *dst = u32::from_le_bytes(src.try_into().unwrap());
-            }
+        let (key_chunks, tail) = key.as_chunks();
+        assert!(tail.is_empty());
+        assert_eq!(key_chunks.len(), key_dst.len());
+        for (src, dst) in key_chunks.iter().zip(key_dst) {
+            *dst = u32::from_le_bytes(*src);
+        }
 
-            assert_eq!(size_of_val(iv_dst), size_of_val(iv));
-            for (src, dst) in iv.chunks_exact(4).zip(iv_dst) {
-                *dst = u32::from_le_bytes(src.try_into().unwrap());
-            }
+        let (iv_chunks, tail) = iv.as_chunks();
+        assert!(tail.is_empty());
+        assert_eq!(iv_chunks.len(), iv_dst.len());
+        for (src, dst) in iv_chunks.iter().zip(iv_dst) {
+            *dst = u32::from_le_bytes(*src);
         }
 
         cfg_if! {
